@@ -388,7 +388,7 @@ window.Rubric = (() => {
       const parsed = JSON.parse(msg?.content ?? 'null');
       const result = turnMode() ? finalizeTurns(p, parsed) : parsed;
       if (!result?.items) throw new Error('Unexpected response: ' + text.slice(0, 300));
-      const record = { result, model: data.model || llm.model, reasoning: effectiveReasoning(), codebookVersion: codebook.version, codebookHash: codebookHash(), at: new Date().toISOString(), usage: data.usage };
+      const record = { participant: participantMeta(p), result, model: data.model || llm.model, reasoning: effectiveReasoning(), codebookVersion: codebook.version, codebookHash: codebookHash(), at: new Date().toISOString(), usage: data.usage };
       results[p.username] = { ...(results[p.username] || {}), [record.codebookHash]: record };
       save(LS_RESULTS, results);
       running.delete(p.username);
@@ -597,7 +597,19 @@ window.Rubric = (() => {
       h('button', { disabled: !!batch || !eligible, onclick: () => codeAll(ps) }, batch ? `Coding ${batch.done}/${batch.total}${batch.failed ? `, ${batch.failed} failed` : ''}…` : `Code ${eligible - coded} uncoded participant(s)`),
       h('button', { disabled: !!batch || !coded, onclick: () => { if (confirm(`Re-code all ${eligible} participants?`)) codeAll(ps, { recode: true }); } }, 'Re-code all'),
       h('span', { class: 'muted' }, `${coded}/${eligible} submitted participants coded with the current codebook`),
-      h('button', { onclick: () => download(`rubric-results-${codebook.version || 'codebook'}.json`, { kind: 'log-viewer-rubric-results', results }) }, 'Export results'),
+      h('button', { onclick: () => download(`rubric-results-${codebook.version || 'codebook'}.json`, exportResults(ps)) }, 'Export results'),
+      h('button', {
+        disabled: !coded || !turnMode(),
+        title: turnMode()
+          ? 'For coders who must not know the condition. Downloads two files: the blinded results (random IDs; only the chat messages and their ICAP codes) and a key that maps IDs back to participants. Keep the key away from the coder.'
+          : 'Needs a codebook with turnCoding',
+        onclick: () => {
+          const { blinded, key } = blindedExport(ps);
+          const v = codebook.version || 'codebook';
+          download(`rubric-results-blinded-${v}.json`, blinded);
+          setTimeout(() => download(`blinding-key-${v}-KEEP-SEPARATE.json`, key), 500); // second download: the browser may ask to allow multiple files
+        },
+      }, 'Blinded export'),
     ));
     if (!batch && lastBatch?.failures.length) {
       box.append(h('div', { class: 'flag bad' }, `${lastBatch.failures.length} of ${lastBatch.total} failed:`,
@@ -623,6 +635,66 @@ window.Rubric = (() => {
     const a = h('a', { href: URL.createObjectURL(new Blob([JSON.stringify(obj, null, 2)], { type: 'application/json' })), download: name });
     document.body.append(a); a.click(); a.remove();
   }
+  // Participant identity from the loaded .jsonl (log-viewer.html's analyze()).
+  function participantMeta(p) {
+    return { username: p.username, condition: p.conditionCode ?? null, conditionName: p.conditionName ?? null, scenario: p.scenario ?? null };
+  }
+  // Results for download. Every record carries `participant` ({ username,
+  // condition, conditionName, scenario }), taken from the loaded logs, so it is
+  // also filled in for records coded before this field existed. If a
+  // participant's log isn't loaded, the stored value is kept (or nulls, flagged
+  // in `participantsNotLoaded`).
+  function exportResults(ps) {
+    const loaded = new Map(ps.map((p) => [p.username, participantMeta(p)]));
+    const out = {};
+    const notLoaded = [];
+    for (const [u, byHash] of Object.entries(results)) {
+      const meta = loaded.get(u);
+      if (!meta) notLoaded.push(u);
+      out[u] = Object.fromEntries(Object.entries(byHash).map(([hash, rec]) => [hash, {
+        participant: meta || rec.participant || { username: u, condition: null, conditionName: null, scenario: null },
+        ...Object.fromEntries(Object.entries(rec).filter(([k]) => k !== 'participant')),
+      }]));
+    }
+    return { kind: 'log-viewer-rubric-results', exportedAt: new Date().toISOString(), ...(notLoaded.length ? { participantsNotLoaded: notLoaded } : {}), results: out };
+  }
+
+  // Blinded export, for coders who must not know the condition.
+  const BLIND_TURN_FIELDS = ['index', 'message', 'text', 'icap', 'elements', 'givens', 'inference'];
+  function blindedExport(ps) {
+    const hash = codebookHash();
+    const loaded = new Map(ps.map((p) => [p.username, participantMeta(p)]));
+    const coded = Object.entries(results).filter(([, byHash]) => byHash[hash]?.result?.turns);
+    // Random order so IDs carry no information about load order, condition or time.
+    const order = coded.map(([u]) => u);
+    for (let i = order.length - 1; i > 0; i--) {
+      const r = crypto.getRandomValues(new Uint32Array(1))[0] % (i + 1);
+      [order[i], order[r]] = [order[r], order[i]];
+    }
+    const width = String(order.length).length < 2 ? 2 : String(order.length).length;
+    const idOf = new Map(order.map((u, i) => [u, `B${String(i + 1).padStart(width, '0')}`]));
+    const participants = {}, key = {};
+    for (const u of order) {
+      const rec = results[u][hash];
+      const meta = loaded.get(u) || rec.participant || { username: u, condition: null, conditionName: null, scenario: null };
+      const id = idOf.get(u);
+      const r = rec.result;
+      const scenario = meta.scenario ?? (r.items?.[0]?.id && Object.entries(codebook.turnCoding?.givens || {}).find(([, gs]) => gs[0]?.id?.split('.')[0] === r.items[0].id.split('_')[0])?.[0]) ?? null;
+      participants[id] = {
+        id, scenario,
+        turns: r.turns.map((t) => Object.fromEntries(BLIND_TURN_FIELDS.map((f) => [f, t[f]]))),
+        totals: { messages: r.totals.messages, codable: r.totals.codable, notCodable: r.totals.notCodable, active: r.totals.active.total, constructive: r.totals.constructive.total },
+        items: r.items.map((it) => ({ id: it.id, level: it.level })),
+      };
+      key[id] = { ...meta, username: u };
+    }
+    const common = { codebookVersion: codebook.version, codebookHash: hash, createdAt: new Date().toISOString() };
+    return {
+      blinded: { kind: 'log-viewer-rubric-results-blinded', ...common, note: 'Condition-blind: no usernames, conditions, AI-suggestion matches or model rationales. IDs are random.', participants },
+      key: { kind: 'log-viewer-blinding-key', ...common, note: 'Maps blinded IDs to participants. Do not give this file to blinded coders.', key },
+    };
+  }
+
   // Accepts a codebook or exported results. Returns true if it recognized the JSON.
   function importJson(obj) {
     if (obj?.kind === 'log-viewer-codebook' || (obj?.items && obj?.levels)) { setCodebook(obj); return 'codebook'; }
@@ -630,8 +702,10 @@ window.Rubric = (() => {
       for (const [u, byHash] of Object.entries(obj.results || {})) results[u] = { ...(results[u] || {}), ...byHash };
       save(LS_RESULTS, results); rerenderAll(); return 'results';
     }
+    // Blinded exports and keys are for use outside the viewer; recognize them so they aren't read as logs.
+    if (obj?.kind === 'log-viewer-rubric-results-blinded' || obj?.kind === 'log-viewer-blinding-key') return 'blinded file (not imported)';
     return null;
   }
 
-  return { get codebook() { return codebook; }, codebookHash, itemsFor, reverseCoded, sources, buildRequest, finalizeTurns, suggestionsFor, code, codeAll, current, latest, rangesFor, highlight, coverage, renderParticipant, renderSettings, importJson, levelLabel };
+  return { get codebook() { return codebook; }, codebookHash, itemsFor, reverseCoded, sources, buildRequest, finalizeTurns, suggestionsFor, exportResults, blindedExport, code, codeAll, current, latest, rangesFor, highlight, coverage, renderParticipant, renderSettings, importJson, levelLabel };
 })();
