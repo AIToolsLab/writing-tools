@@ -3,6 +3,13 @@
 // highlight the quoted evidence in the participant's own text so you can check
 // it and see what the rubric doesn't capture.
 //
+// If the codebook has a `turnCoding` section, coding is turn-level instead:
+// the LLM codes every participant chat message (ICAP code, elements, givens,
+// inference, matching AI suggestions), and the stored result is
+// { turns, items, totals, ... }. `turns` is the per-message table; source,
+// evidence, `items` (element levels) and `totals` are derived in code from it.
+// See default-codebook.js.
+//
 // Uses globals from log-viewer.html (h, answerText, rerenderAll), analysis.js
 // (findQuote), study-materials.js (STUDY_MATERIALS) and default-codebook.js
 // (DEFAULT_CODEBOOK). Everything is stored in this browser's localStorage.
@@ -72,6 +79,16 @@ window.Rubric = (() => {
       if (it.scenarios && !Array.isArray(it.scenarios)) errs.push(`Item ${it.id}: scenarios must be an array of scenario ids`);
     }
     for (const lv of cb.levels || []) if (!Number.isInteger(lv.value) || !lv.label) errs.push('Each level needs an integer `value` and a `label`');
+    const tc = cb.turnCoding;
+    if (tc) {
+      if (!Array.isArray(tc.codes) || !tc.codes.length) errs.push('`turnCoding.codes` must be a non-empty array of { value, label }');
+      if (!tc.elements || !Object.keys(tc.elements).length) errs.push('`turnCoding.elements` must map element codes (e.g. R, A, E, C) to descriptions');
+      if (!tc.givens || typeof tc.givens !== 'object') errs.push('`turnCoding.givens` must map scenario ids to lists of { id, el, text }');
+      for (const it of cb.items || []) {
+        const el = it.id.split('_').pop();
+        if (tc.elements && !(el in tc.elements)) errs.push(`Item ${it.id}: in turn coding, item ids must end in _<element> (one of ${Object.keys(tc.elements).join(', ')})`);
+      }
+    }
     return errs;
   }
   function setCodebook(cb) {
@@ -84,7 +101,10 @@ window.Rubric = (() => {
   }
   // Coding results are tied to the parts of the codebook the coder sees.
   function codebookHash(cb = codebook) {
-    const s = JSON.stringify([cb.instructions, cb.levels, cb.items]);
+    const parts = [cb.instructions, cb.levels, cb.items];
+    const tc = cb.turnCoding;
+    if (tc) parts.push([tc.elements, tc.codes, tc.decisionRules, tc.source?.codes, tc.givens, tc.inferenceExamples]);
+    const s = JSON.stringify(parts);
     let x = 0x811c9dc5;
     for (let i = 0; i < s.length; i++) { x ^= s.charCodeAt(i); x = Math.imul(x, 0x01000193) >>> 0; }
     return x.toString(16).padStart(8, '0');
@@ -120,8 +140,189 @@ window.Rubric = (() => {
     return out;
   }
 
+  // ---- Turn coding (codebook.turnCoding) ----
+  // One record per participant chat message (ICAP code, elements, givens,
+  // inference, source). The LLM codes the messages and lists matching AI
+  // suggestions; the source code, evidence, element levels (result.items) and
+  // totals are derived here, so they follow the codebook's rules exactly.
+  const turnMode = (cb = codebook) => !!cb.turnCoding;
+  const elementOf = (itemId) => itemId.split('_').pop();
+
+  // Times are compared as epoch ms and shown as ISO (UTC).
+  // Chat messages: log-viewer.html's analyze() sets m.t (ms) from extra_data.timestamp.
+  function chatTime(m) {
+    const ms = Number.isFinite(m.t) ? m.t : Date.parse(m.timestamp ?? m.extra_data?.timestamp ?? '');
+    return Number.isFinite(ms) ? ms : null;
+  }
+  const iso = (ms) => new Date(ms).toISOString();
+
+  // Distinct AI suggestions (one per "- " line), each with the time it was first shown.
+  // p.aiResponses are the raw aiResponse:* events (e._t = ms, set by analyze()).
+  function suggestionsFor(p) {
+    const byText = new Map();
+    for (const e of p.aiResponses || []) {
+      const res = e.extra_data?.generation?.result;
+      if (typeof res !== 'string' || /Insufficient content to generate suggestions/i.test(res)) continue;
+      const t = Number.isFinite(e._t) ? e._t : Date.parse(e.timestamp);
+      if (!Number.isFinite(t)) continue;
+      for (const line of res.split('\n')) {
+        const m = line.match(/^\s*[-•*]\s+(.*\S)/);
+        if (!m) continue;
+        const prev = byText.get(m[1]);
+        if (prev) { prev.firstShownMs = Math.min(prev.firstShownMs, t); prev.timesShown++; }
+        else byText.set(m[1], { firstShownMs: t, timesShown: 1, text: m[1] });
+      }
+    }
+    return [...byText.values()].sort((a, b) => a.firstShownMs - b.firstShownMs)
+      .map((s, i) => ({ id: `S${i + 1}`, firstShown: iso(s.firstShownMs), ...s }));
+  }
+
+  function turnContext(p) {
+    const chats = sources(p).filter((s) => s.kind === 'chat').map((s) => ({ ...s, time: chatTime(s.msg) }));
+    const missing = chats.filter((c) => c.time == null);
+    if (missing.length) throw new Error(`No timestamp on ${missing.map((c) => c.id).join(', ')}: can't tell which AI suggestions came before each message.`);
+    return { chats, suggestions: suggestionsFor(p), tc: codebook.turnCoding };
+  }
+
+  function buildTurnRequest(p) {
+    const ctx = turnContext(p);
+    const { chats, tc } = ctx;
+    // Only suggestions shown before the last chat message can match anything.
+    const lastChat = Math.max(-Infinity, ...chats.map((c) => c.time));
+    const suggestions = ctx.suggestions.filter((s) => s.firstShownMs < lastChat);
+    const sc = STUDY_MATERIALS.scenarios[p.scenario];
+    const givens = tc.givens[p.scenario] || [];
+    const examples = tc.inferenceExamples?.[p.scenario] || [];
+    const items = itemsFor(p.scenario);
+    const chatIds = new Map(chats.map((c) => [c.msg, c]));
+    const transcript = p.taskChat.map((m) => {
+      const c = chatIds.get(m);
+      if (c) return `[${c.id}] [${iso(c.time)}] Participant: ${m.content}`;
+      const t = chatTime(m);
+      return `(context)${t != null ? ` [${iso(t)}]` : ''} Colleague: ${m.content}`;
+    });
+    const lines = [
+      '# Scenario', sc ? `${sc.taskTitle}\n${sc.taskDescription}` : `(unknown scenario ${p.scenario})`,
+      '', '## Givens (the ONLY facts that count as given)', ...givens.map((g) => `- ${g.id} [${g.el}]: ${g.text}`),
+      '', '## Example inferences (Constructive; not exhaustive)', ...(examples.length ? examples.map((x) => `- [${x.el.join(', ')}] ${x.text}`) : ['(none listed)']),
+      '', '# Chat with the colleague', 'Lines tagged [chatN] are the participant\'s messages: code each one. Colleague lines are context only. Times are UTC.', ...(transcript.length ? transcript : ['(no messages)']),
+      '', `# AI suggestions shown to the participant (${suggestions.length}), with the time each was FIRST shown`,
+      ...(suggestions.length ? suggestions.map((s) => `- ${s.id} [${s.firstShown}]: ${s.text}`) : ['(none: this participant was shown no AI suggestions)']),
+      '', '# What to return',
+      'One entry in `turns` for EVERY [chatN] message, in order.',
+      '`matchingSuggestions`: every suggestion FIRST SHOWN BEFORE that message\'s time that expresses the same proposition (for A: the same given; for C: the same concern or inference). Same general topic but a different proposition is not a match. `closestSuggestion`: the single best match, or "".',
+      '`aiSupplied`: "none" if no match; "concern" if the matches raise the concern or fact but not the resolution the participant proposes; "concern_and_resolution" if they also propose it; "na" for NC.',
+      'For NC messages: empty `elements`, `givens`, `matchingSuggestions`; `inference` and `closestSuggestion` "".',
+      '`inference`: for C, the non-given proposition in one sentence; otherwise "". `rationale`: one or two sentences. `notes`: anything a reviewer should check, or "".',
+      '`rubricFeedback`: where the codebook was hard to apply (ambiguous rules, borderline givens). Use itemId "" for general feedback.',
+    ];
+    const ids = suggestions.map((s) => s.id);
+    const givenIds = givens.map((g) => g.id);
+    const itemIds = items.map((it) => it.id);
+    const schema = {
+      type: 'object', additionalProperties: false, required: ['turns', 'rubricFeedback'],
+      properties: {
+        turns: { type: 'array', items: { type: 'object', additionalProperties: false,
+          required: ['message', 'icap', 'elements', 'givens', 'inference', 'matchingSuggestions', 'closestSuggestion', 'aiSupplied', 'rationale', 'notes'],
+          properties: {
+            message: { type: 'string', enum: chats.length ? chats.map((c) => c.id) : [''] },
+            icap: { type: 'string', enum: tc.codes.map((c) => c.value) },
+            elements: { type: 'array', items: { type: 'string', enum: Object.keys(tc.elements) } },
+            givens: { type: 'array', items: { type: 'string', enum: givenIds.length ? givenIds : [''] } },
+            inference: { type: 'string' },
+            matchingSuggestions: { type: 'array', items: { type: 'string', enum: ids.length ? ids : [''] } },
+            closestSuggestion: { type: 'string', enum: [...ids, ''] },
+            aiSupplied: { type: 'string', enum: ['none', 'concern', 'concern_and_resolution', 'na'] },
+            rationale: { type: 'string' },
+            notes: { type: 'string' },
+          } } },
+        rubricFeedback: { type: 'array', items: { type: 'object', additionalProperties: false, required: ['itemId', 'issue', 'suggestion'], properties: {
+          itemId: { type: 'string', enum: [...itemIds, ''] }, issue: { type: 'string' }, suggestion: { type: 'string' } } } },
+      },
+    };
+    const system = [
+      'You code research data from a study of how people write workplace emails with AI help.',
+      'The participant chatted with a colleague (an AI playing a coworker) to learn about a situation, then wrote an email. While writing, an AI assistant may have shown them suggestions written from the recipient\'s perspective.',
+      '', codebook.instructions || '',
+      '', '# Rhetorical-situation elements', ...Object.entries(tc.elements).map(([k, v]) => `- ${k} = ${v}`),
+      '', '# ICAP codes (one per message)', ...tc.codes.map((c) => `- ${c.value} (${c.label}): ${c.description}`),
+      '', '# Decision rules', ...(tc.decisionRules || []).map((r) => `- ${r}`),
+      '', '# Matching AI suggestions', ...(tc.source?.codes || []).filter((c) => c.value === 'AI').map((c) => `- ${c.description}`),
+    ].join('\n');
+    return {
+      body: { model: llm.model, messages: [{ role: 'system', content: system }, { role: 'user', content: lines.join('\n') }],
+        response_format: { type: 'json_schema', json_schema: { name: 'turn_coding', strict: true, schema } },
+        ...reasoningParams() },
+      sourceIds: chats.map((c) => c.id), itemIds,
+    };
+  }
+
+  // Model answer -> stored result: { turns, items, totals, aiSuggestionsShown, uncaptured, rubricFeedback }
+  function finalizeTurns(p, raw) {
+    const { chats, suggestions } = turnContext(p);
+    if (!Array.isArray(raw?.turns)) throw new Error('Unexpected response: no `turns` array');
+    const byId = new Map(suggestions.map((s) => [s.id, s]));
+    const coded = new Map();
+    for (const t of raw.turns) if (!coded.has(t.message)) coded.set(t.message, t);
+    const skipped = chats.filter((c) => !coded.has(c.id)).map((c) => c.id);
+    if (skipped.length) throw new Error(`The model did not code ${skipped.join(', ')}. Re-code.`);
+
+    const turns = chats.map((c, i) => {
+      const t = coded.get(c.id);
+      const nc = t.icap === 'NC';
+      const before = suggestions.filter((s) => s.firstShownMs < c.time);
+      const warnings = [];
+      const matches = nc ? [] : (t.matchingSuggestions || []).filter((id) => {
+        if (!id) return false;
+        const s = byId.get(id);
+        if (!s) { warnings.push(`unknown suggestion ${id}`); return false; }
+        if (s.firstShownMs >= c.time) { warnings.push(`dropped ${id}: first shown after the message`); return false; }
+        return true;
+      });
+      let source, sourceEvidence;
+      if (nc) { source = 'NA'; sourceEvidence = ''; }
+      else if (!before.length) { source = 'Self'; sourceEvidence = 'no AI output yet'; }
+      else if (matches.length) {
+        source = 'AI';
+        const earliest = matches.map((id) => byId.get(id)).sort((a, b) => a.firstShownMs - b.firstShownMs)[0];
+        const closest = matches.includes(t.closestSuggestion) ? byId.get(t.closestSuggestion) : earliest;
+        sourceEvidence = [earliest, ...(closest !== earliest ? [closest] : [])].map((s) => ({ id: s.id, timestamp: s.firstShown, quote: s.text }));
+      } else { source = 'Self'; sourceEvidence = 'no matching suggestion'; }
+      if (t.icap === 'C' && !t.inference) warnings.push('Constructive but no inference stated');
+      return {
+        index: i + 1, message: c.id, timestamp: iso(c.time), text: c.text,
+        icap: t.icap, elements: nc ? [] : t.elements, givens: nc ? [] : (t.givens || []).filter(Boolean),
+        inference: t.icap === 'C' ? t.inference : '',
+        source, sourceEvidence, aiSupplied: nc ? 'na' : matches.length ? t.aiSupplied : 'none',
+        candidatesBefore: before.length, matchedSuggestions: matches,
+        rationale: t.rationale, notes: [t.notes, ...warnings].filter(Boolean).join(' | '),
+      };
+    });
+
+    const totals = { messages: turns.length, codable: 0, notCodable: 0, active: { total: 0, Self: 0, AI: 0 }, constructive: { total: 0, Self: 0, AI: 0 } };
+    for (const t of turns) {
+      if (t.icap === 'NC') { totals.notCodable++; continue; }
+      totals.codable++;
+      const b = t.icap === 'C' ? totals.constructive : totals.active;
+      b.total++; b[t.source] = (b[t.source] || 0) + 1;
+    }
+    // Element levels: the highest code among messages tagged with the element (0 none, 1 A, 2 C).
+    const items = itemsFor(p.scenario).map((it) => {
+      const el = elementOf(it.id);
+      const tagged = turns.filter((t) => t.icap !== 'NC' && t.elements.includes(el));
+      const level = tagged.reduce((m, t) => Math.max(m, t.icap === 'C' ? 2 : 1), 0);
+      return {
+        id: it.id, level,
+        evidence: tagged.map((t) => ({ source: t.message, quote: t.text })),
+        rationale: tagged.length ? `Derived from turns: ${tagged.map((t) => `${t.message} (${t.icap}, ${t.source})`).join(', ')}.` : 'No chat message refers to this element.',
+      };
+    });
+    return { turns, items, totals, aiSuggestionsShown: suggestions.length, uncaptured: [], rubricFeedback: raw.rubricFeedback || [] };
+  }
+
   // ---- Prompt ----
   function buildRequest(p) {
+    if (turnMode()) return buildTurnRequest(p);
     const srcs = sources(p);
     const items = itemsFor(p.scenario);
     const sc = STUDY_MATERIALS.scenarios[p.scenario];
@@ -184,7 +385,8 @@ window.Rubric = (() => {
       if (msg?.content == null && (msg?.reasoning_content || msg?.reasoning)) {
         throw new Error('The answer came back as reasoning with no content. Set Reasoning to Off.');
       }
-      const result = JSON.parse(msg?.content ?? 'null');
+      const parsed = JSON.parse(msg?.content ?? 'null');
+      const result = turnMode() ? finalizeTurns(p, parsed) : parsed;
       if (!result?.items) throw new Error('Unexpected response: ' + text.slice(0, 300));
       const record = { result, model: data.model || llm.model, reasoning: effectiveReasoning(), codebookVersion: codebook.version, codebookHash: codebookHash(), at: new Date().toISOString(), usage: data.usage };
       results[p.username] = { ...(results[p.username] || {}), [record.codebookHash]: record };
@@ -286,7 +488,9 @@ window.Rubric = (() => {
     const srcs = sources(p);
     wrap.append(h('div', { class: 'rubric-bar' },
       h('button', { disabled: state === 'running' || !srcs.length, onclick: () => code(p).catch(() => {}) }, state === 'running' ? 'Coding…' : record ? (stale ? 'Re-code with current codebook' : 'Re-code') : 'Code with LLM'),
-      h('span', { class: 'muted' }, `Sends this participant's chat, email and survey answers to ${llm.baseUrl} (${llm.model}).`),
+      h('span', { class: 'muted' }, turnMode()
+        ? `Sends this participant's chat and the AI suggestions they were shown to ${llm.baseUrl} (${llm.model}).`
+        : `Sends this participant's chat, email and survey answers to ${llm.baseUrl} (${llm.model}).`),
       state && state !== 'running' ? h('span', { class: 'flag bad' }, state) : null,
     ));
     if (!record) {
@@ -295,6 +499,31 @@ window.Rubric = (() => {
     }
     wrap.append(h('p', { class: stale ? 'flag warn' : 'muted' },
       `${stale ? 'STALE: coded with a different codebook. ' : ''}Codebook ${record.codebookVersion ?? '?'} (${record.codebookHash}) · ${record.model}${record.reasoning ? ` (reasoning ${record.reasoning})` : ''} · ${new Date(record.at).toLocaleString()}`));
+
+    // Turns (turn coding)
+    if (record.result.turns) {
+      const t = record.result.totals || {};
+      const fmtTime = (iso) => (iso || '').slice(11, 19);
+      const codeLabel = (v) => codebook.turnCoding?.codes?.find((c) => c.value === v)?.label || v;
+      wrap.append(h('h4', {}, 'Turn coding'),
+        h('p', { class: 'muted' }, `Active ${t.active?.total ?? 0} (Self ${t.active?.Self ?? 0}, AI ${t.active?.AI ?? 0}) · Constructive ${t.constructive?.total ?? 0} (Self ${t.constructive?.Self ?? 0}, AI ${t.constructive?.AI ?? 0}) · Not codable ${t.notCodable ?? 0} · ${record.result.aiSuggestionsShown ?? 0} distinct AI suggestions shown. Times UTC.`),
+        h('table', { class: 'rubric-items turn-table' },
+          h('thead', {}, h('tr', {}, ['#', 'Time', 'Participant message', 'ICAP', 'Elements', 'Given / inference', 'Source', 'Evidence', 'Rationale / notes'].map((x) => h('th', {}, x)))),
+          h('tbody', {}, record.result.turns.map((r) => h('tr', {},
+            h('td', {}, String(r.index)),
+            h('td', {}, fmtTime(r.timestamp)),
+            h('td', {}, `“${r.text}”`),
+            h('td', { class: `lvl lvl-${r.icap === 'C' ? 2 : r.icap === 'A' ? 1 : 0}` }, codeLabel(r.icap)),
+            h('td', {}, r.elements.map((e) => codebook.turnCoding?.elements?.[e]?.split(':')[0] || e).join(', ') || '—'),
+            h('td', {}, r.icap === 'C' ? `Inference: ${r.inference}` : r.givens.length ? `Givens: ${r.givens.join(', ')}` : '—'),
+            h('td', {}, r.source),
+            h('td', {}, Array.isArray(r.sourceEvidence)
+              ? r.sourceEvidence.map((e) => h('div', { class: 'ev' }, `AI ${e.id} (${fmtTime(e.timestamp)}): “${e.quote}”`))
+              : (r.sourceEvidence || '—'), h('div', { class: 'muted' }, `${r.candidatesBefore} suggestion(s) shown before`)),
+            h('td', {}, r.rationale, r.notes ? h('div', { class: 'muted' }, r.notes) : null),
+          )))));
+      wrap.append(h('h4', {}, 'Element levels (derived from the turns)'));
+    }
 
     // Items
     const allMissing = [];
@@ -404,5 +633,5 @@ window.Rubric = (() => {
     return null;
   }
 
-  return { get codebook() { return codebook; }, codebookHash, itemsFor, reverseCoded, sources, buildRequest, code, codeAll, current, latest, rangesFor, highlight, coverage, renderParticipant, renderSettings, importJson, levelLabel };
+  return { get codebook() { return codebook; }, codebookHash, itemsFor, reverseCoded, sources, buildRequest, finalizeTurns, suggestionsFor, code, codeAll, current, latest, rangesFor, highlight, coverage, renderParticipant, renderSettings, importJson, levelLabel };
 })();
