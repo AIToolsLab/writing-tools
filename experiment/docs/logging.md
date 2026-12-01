@@ -87,6 +87,18 @@ quote in the participant's text (and warns when a quote isn't there verbatim), s
 check the coding and see what was left uncited. Results are stored per codebook hash, so
 editing the rubric marks earlier results stale. Export/import them as JSON to share.
 
+**Turn-level coding.** If the codebook has a `turnCoding` section (the default codebook
+does: ICAP Active/Constructive/NC coding of the chat with the colleague, by rhetorical
+element), "Code with LLM" instead codes every participant chat message between
+`taskStart` and `taskComplete`. The prompt contains the scenario givens, example
+inferences, the chat with timestamps, and the AI suggestions (lines starting with "- " from
+`aiResponse:*`, numbered S1… by the time each was first shown). The model returns a code,
+elements, givens, inference and matching suggestions for each message. The source
+(`AI`/`Self`), evidence, totals and element levels are derived in `rubric.js`. Results are
+stored and exported as `result.turns`, `result.totals` and `result.items`. Known
+limitation: full-draft output has almost no bulleted lines, so its ideas default to
+`Self`. See the header comment in `default-codebook.js` for the full scheme.
+
 The default endpoint is OpenAI's API (`https://api.openai.com/v1`). Paste your own API key into the viewer's settings. You can also point the viewer at another OpenAI-compatible server (e.g. `https://openrouter.ai/api/v1`) with your own key. Check that your consent language covers the provider you send participant text to.
 
 The viewer can't import the survey definitions, so `log-viewer/study-materials.js` is
