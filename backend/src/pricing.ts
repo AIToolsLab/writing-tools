@@ -35,8 +35,8 @@ interface Rate {
 	cacheWrite12h?: number;
 }
 
-// Keyed by model prefix, so dated snapshots (gpt-4o-2024-08-06) inherit the base
-// model's rate. Longest matching prefix wins, so gpt-4o-mini beats gpt-4o.
+// Keyed by model name. A dated snapshot of a listed model (gpt-4o-2024-08-06)
+// inherits its rate; see rateFor.
 const RATES: Record<string, Rate> = {
 	'gpt-4o': { input: 2.5, cachedInput: 1.25, output: 10.0 },
 	'gpt-4o-mini': { input: 0.15, cachedInput: 0.075, output: 0.6 },
@@ -63,13 +63,22 @@ const RATES: Record<string, Rate> = {
 	},
 };
 
+/** A dated snapshot suffix, as in gpt-4o-2024-08-06. */
+const SNAPSHOT_SUFFIX = /^-\d{4}-\d{2}-\d{2}$/;
+
+/**
+ * The rate for a listed model or a dated snapshot of one. Other names that only
+ * start with a listed one (gpt-4o-audio-preview, gpt-4o-search-preview) are
+ * different products with different prices, so they get no rate.
+ */
 function rateFor(model: string): Rate | null {
-	let best: { prefix: string; rate: Rate } | null = null;
-	for (const [prefix, rate] of Object.entries(RATES)) {
-		if (!model.startsWith(prefix)) continue;
-		if (!best || prefix.length > best.prefix.length) best = { prefix, rate };
+	if (Object.hasOwn(RATES, model)) return RATES[model]!;
+	for (const [name, rate] of Object.entries(RATES)) {
+		if (model.startsWith(name) && SNAPSHOT_SUFFIX.test(model.slice(name.length))) {
+			return rate;
+		}
 	}
-	return best?.rate ?? null;
+	return null;
 }
 
 /**

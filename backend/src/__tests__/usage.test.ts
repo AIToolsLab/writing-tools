@@ -238,4 +238,17 @@ describe('isPricedModel', () => {
 		expect(isPricedModel('gpt-9-ultra')).toBe(false);
 		expect(isPricedModel('unknown')).toBe(false);
 	});
+
+	it('refuses other models whose names only start with a listed one', () => {
+		expect(isPricedModel('gpt-4o-audio-preview')).toBe(false);
+		expect(isPricedModel('gpt-4o-search-preview')).toBe(false);
+		expect(isPricedModel('gpt-4o-transcribe')).toBe(false);
+		expect(isPricedModel('gpt-6-luna-preview')).toBe(false);
+	});
+
+	it('prices a snapshot of gpt-4o-mini as gpt-4o-mini, not gpt-4o', () => {
+		const counts = { inputTokens: 0, cachedInputTokens: 0, outputTokens: 1_000_000 };
+		expect(costUsd({ model: 'gpt-4o-mini-2024-07-18', ...counts })).toBeCloseTo(0.6, 10);
+		expect(costUsd({ model: 'gpt-4o-2024-08-06', ...counts })).toBeCloseTo(10.0, 10);
+	});
 });
