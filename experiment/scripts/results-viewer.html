@@ -1,0 +1,570 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Coding results viewer</title>
+<!--
+  Viewer and editor for turn-coding results exported from log-viewer.html:
+    - "Export results"  (kind: log-viewer-rubric-results)
+    - "Blinded export"  (kind: log-viewer-rubric-results-blinded), optionally with
+      its key (kind: log-viewer-blinding-key) to reveal username / condition / scenario.
+  Open this file directly in a browser and drop the .json file(s) on the page.
+  Everything stays in this browser. Edits are kept in localStorage until you
+  download the edited file ("Download edited JSON").
+  Uses default-codebook.js, if found (this folder, or log-viewer/ when this file sits next to
+  log-viewer.html), for code labels and given texts.
+-->
+<style>
+  :root {
+    color-scheme: light;
+    --surface: #fcfcfb; --surface-2: #f3f2ef; --border: #dddcd7;
+    --text: #0b0b0b; --text-2: #52514e; --text-3: #77766f;
+    --accent: #2a78d6; --edited: #fdf3d8; --edited-border: #c9a227;
+    --bad-bg: #fde8e7; --bad: #a32020; --info-bg: #e8f0fb; --info: #1f4f8f; --ok: #1d6b1d;
+    --a-bg: #e8f0fb; --c-bg: #e3f4ea; --nc-bg: #f3f2ef;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      color-scheme: dark;
+      --surface: #1a1a19; --surface-2: #252524; --border: #3a3a38;
+      --text: #f0efec; --text-2: #c3c2b7; --text-3: #9a998f;
+      --accent: #3987e5; --edited: #3f3214; --edited-border: #c9a227;
+      --bad-bg: #4a1d1c; --bad: #ffb4b0; --info-bg: #1c2d47; --info: #a9c8f5; --ok: #8fd18f;
+      --a-bg: #1c2d47; --c-bg: #173826; --nc-bg: #2c2c2a;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.45 system-ui, -apple-system, Segoe UI, sans-serif; background: var(--surface); color: var(--text); }
+  header.bar { padding: 10px 20px; border-bottom: 1px solid var(--border); display: flex; gap: 12px; align-items: center; flex-wrap: wrap; position: sticky; top: 0; background: var(--surface); z-index: 5; }
+  header.bar h1 { font-size: 16px; margin: 0 8px 0 0; }
+  main { padding: 16px 20px 80px; }
+  button, .filebtn, select { font: inherit; padding: 4px 10px; border: 1px solid var(--border); background: var(--surface-2); color: var(--text); border-radius: 6px; cursor: pointer; }
+  button:disabled { opacity: .45; cursor: default; }
+  .filebtn input { display: none; }
+  .muted { color: var(--text-3); }
+  .small { font-size: 12px; }
+  .mono { font-family: var(--mono); font-size: 12px; }
+  .flag { display: inline-block; font-size: 11px; padding: 1px 7px; border-radius: 10px; white-space: nowrap; }
+  .flag.bad { background: var(--bad-bg); color: var(--bad); }
+  .flag.info { background: var(--info-bg); color: var(--info); }
+  .flag.ok { color: var(--ok); border: 1px solid currentColor; }
+  .flag.edited { background: var(--edited); border: 1px solid var(--edited-border); }
+  #drop-hint { border: 2px dashed var(--border); border-radius: 12px; padding: 48px; text-align: center; color: var(--text-2); margin-top: 20px; }
+  body.dragging #drop-overlay { display: flex; }
+  #drop-overlay { display: none; position: fixed; inset: 0; background: rgba(42,120,214,.12); border: 4px dashed var(--accent); align-items: center; justify-content: center; font-size: 22px; z-index: 10; pointer-events: none; }
+
+  .nav { display: flex; align-items: center; gap: 8px; margin-left: auto; }
+  .nav button.arrow { font-size: 18px; line-height: 1; padding: 4px 14px; }
+  .nav select { max-width: 320px; }
+
+  .who { display: flex; flex-wrap: wrap; gap: 6px 28px; align-items: baseline; padding: 12px 14px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface-2); }
+  .who .field { display: flex; flex-direction: column; }
+  .who .label { font-size: 11px; color: var(--text-3); text-transform: uppercase; letter-spacing: .04em; }
+  .who .value { font-size: 16px; font-weight: 600; }
+  .who .value.hidden { color: var(--text-3); font-weight: 400; font-style: italic; }
+  .who .right { margin-left: auto; display: flex; gap: 10px; align-items: center; }
+
+  .summary { display: flex; flex-wrap: wrap; gap: 6px 20px; margin: 10px 2px 14px; color: var(--text-2); }
+  .summary b { color: var(--text); }
+  .lvl { display: inline-block; min-width: 1.6em; text-align: center; border-radius: 4px; padding: 0 4px; font-weight: 600; }
+  .lvl-0 { background: var(--nc-bg); color: var(--text-3); }
+  .lvl-1 { background: var(--a-bg); }
+  .lvl-2 { background: var(--c-bg); }
+
+  table.turns { border-collapse: collapse; width: 100%; }
+  table.turns th, table.turns td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--border); vertical-align: top; }
+  table.turns th { font-size: 12px; color: var(--text-2); font-weight: 600; background: var(--surface); position: sticky; top: var(--bar-h, 52px); z-index: 2; }
+  table.turns td.num { width: 2.5em; color: var(--text-3); font-variant-numeric: tabular-nums; }
+  table.turns td.msg { min-width: 220px; width: 22%; white-space: pre-wrap; word-wrap: break-word; }
+  table.turns td.msg .time { display: block; font-size: 11px; color: var(--text-3); }
+  tr.icap-A td.code { background: var(--a-bg); }
+  tr.icap-C td.code { background: var(--c-bg); }
+  tr.icap-NC td.code { background: var(--nc-bg); }
+  td.edited, td .edited { box-shadow: inset 3px 0 0 var(--edited-border); background: var(--edited) !important; }
+  textarea, input[type=text] { font: inherit; width: 100%; color: var(--text); background: var(--surface); border: 1px solid var(--border); border-radius: 4px; padding: 3px 6px; resize: vertical; }
+  textarea { min-height: 2.4em; }
+  td select { width: 100%; padding: 3px 4px; }
+  table.turns td.code { min-width: 150px; }
+  table.turns td.els { min-width: 140px; }
+  table.turns td.els .chips { flex-wrap: nowrap; }
+  table.turns td.src { min-width: 190px; }
+  table.turns td.rat { min-width: 220px; }
+  table.turns td.note { min-width: 150px; }
+  table.turns td.giv { min-width: 180px; }
+  table.turns td.inf { min-width: 200px; }
+  .table-wrap { }
+  .chips { display: flex; gap: 4px; flex-wrap: wrap; }
+  .chip { border: 1px solid var(--border); border-radius: 12px; padding: 1px 9px; font-size: 12px; cursor: pointer; user-select: none; background: var(--surface); }
+  .chip.on { background: var(--accent); color: #fff; border-color: var(--accent); }
+  .ev { font-size: 12px; margin: 2px 0; }
+  .ev .id { font-family: var(--mono); color: var(--text-3); }
+  .warn-text { color: var(--bad); font-size: 11px; }
+  .row-actions button { font-size: 11px; padding: 1px 6px; }
+  details.givens { margin: 14px 0; }
+  details.givens summary { cursor: pointer; color: var(--text-2); }
+  details.givens li { margin: 2px 0; }
+  .status { font-size: 12px; color: var(--text-2); }
+  kbd { font-family: var(--mono); font-size: 11px; border: 1px solid var(--border); border-bottom-width: 2px; border-radius: 3px; padding: 0 4px; }
+</style>
+</head>
+<body>
+<div id="drop-overlay">Drop results / key files</div>
+<header class="bar">
+  <h1>Coding results viewer</h1>
+  <label class="filebtn">Open results…<input type="file" id="file-input" accept=".json" multiple></label>
+  <label class="filebtn" id="key-btn" hidden>Load key…<input type="file" id="key-input" accept=".json"></label>
+  <select id="hash-select" hidden title="Codebook version (results are stored per codebook)"></select>
+  <button id="download-btn" hidden>Download edited JSON</button>
+  <button id="discard-btn" hidden title="Throw away all edits made in this browser for this file">Discard edits</button>
+  <span id="status" class="status"></span>
+  <div class="nav" id="nav" hidden>
+    <button class="arrow" id="prev-btn" title="Previous participant (←)">‹</button>
+    <select id="jump"></select>
+    <button class="arrow" id="next-btn" title="Next participant (→)">›</button>
+  </div>
+</header>
+<main>
+  <div id="drop-hint">
+    <p><b>Drop an exported results file (normal or blinded) anywhere on this page.</b></p>
+    <p class="muted">For a blinded file, drop its key file too to see usernames, conditions and scenarios.<br>Use <kbd>←</kbd> <kbd>→</kbd> to move between participants. Edits are highlighted and kept in this browser until you download them.</p>
+  </div>
+  <section id="view"></section>
+</main>
+
+<script>
+'use strict';
+
+// ---------------------------------------------------------------------------
+// Codebook (optional): labels, elements, given texts
+// ---------------------------------------------------------------------------
+let CB = null, TC = null;
+let ELEMENTS = { R: 'Rhetor', A: 'Audience', E: 'Exigence', C: 'Constraints' };
+let CODES = [['A', 'Active'], ['C', 'Constructive'], ['NC', 'Not codable']];
+const SOURCES = [['AI', 'AI-prompted'], ['Self', 'Self-generated'], ['NA', 'Not applicable']];
+let GIVEN_TEXT = new Map();
+const CODEBOOK_PATHS = ['default-codebook.js', 'log-viewer/default-codebook.js'];
+function loadScript(src) {
+  return new Promise((resolve) => {
+    const el = document.createElement('script');
+    el.src = src; el.onload = () => resolve(true); el.onerror = () => { el.remove(); resolve(false); };
+    document.head.append(el);
+  });
+}
+async function loadCodebook() {
+  for (const src of CODEBOOK_PATHS) {
+    if (await loadScript(src) && typeof DEFAULT_CODEBOOK === 'object') break;
+  }
+  CB = typeof DEFAULT_CODEBOOK === 'object' ? DEFAULT_CODEBOOK : null;
+  TC = CB?.turnCoding || null;
+  if (TC?.elements) ELEMENTS = Object.fromEntries(Object.entries(TC.elements).map(([k, v]) => [k, String(v).split(':')[0]]));
+  if (TC?.codes) CODES = TC.codes.map((c) => [c.value, c.label]);
+  GIVEN_TEXT = new Map(Object.values(TC?.givens || {}).flat().map((g) => [g.id, g.text]));
+}
+
+// ---------------------------------------------------------------------------
+// State
+// ---------------------------------------------------------------------------
+let data = null;        // the loaded JSON (never mutated; edits live in `edits`)
+let fileName = '';
+let mode = null;        // 'normal' | 'blinded'
+let hash = null;        // selected codebook hash (normal mode)
+let list = [];          // [{ id, label }] participants for the current view
+let pos = 0;
+let keyMap = null;      // blinded: id -> { username, condition, conditionName, scenario }
+let edits = {};         // participantId -> { turns: { index: { field: value } }, notes: { index: text }, reviewed: bool }
+let storeKey = null;
+
+const $ = (s) => document.querySelector(s);
+function h(tag, attrs = {}, ...kids) {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v == null || v === false) continue;
+    if (k === 'class') el.className = v;
+    else if (k.startsWith('on')) el.addEventListener(k.slice(2), v);
+    else if (k === 'value') el.value = v;
+    else el.setAttribute(k, v === true ? '' : v);
+  }
+  for (const c of kids.flat(Infinity)) if (c != null && c !== false) el.append(c instanceof Node ? c : document.createTextNode(String(c)));
+  return el;
+}
+const clone = (x) => JSON.parse(JSON.stringify(x));
+const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+
+// ---------------------------------------------------------------------------
+// Loading
+// ---------------------------------------------------------------------------
+async function addFiles(files) {
+  const msgs = [];
+  // Results first, then keys, so a key dropped together with its file matches.
+  const parsed = [];
+  for (const f of files) {
+    try { parsed.push({ name: f.name, obj: JSON.parse(await f.text()) }); }
+    catch (e) { msgs.push(`${f.name}: not valid JSON`); }
+  }
+  parsed.sort((a, b) => (a.obj?.kind === 'log-viewer-blinding-key') - (b.obj?.kind === 'log-viewer-blinding-key'));
+  for (const { name, obj } of parsed) {
+    if (obj?.kind === 'log-viewer-rubric-results' || obj?.kind === 'log-viewer-rubric-results-blinded') msgs.push(loadResults(obj, name));
+    else if (obj?.kind === 'log-viewer-blinding-key') msgs.push(loadKey(obj, name));
+    else msgs.push(`${name}: not a results or key file (kind: ${obj?.kind ?? 'none'})`);
+  }
+  setStatus(msgs.filter(Boolean).join(' · '));
+  render();
+}
+
+function loadResults(obj, name) {
+  data = obj; fileName = name;
+  mode = obj.kind === 'log-viewer-rubric-results-blinded' ? 'blinded' : 'normal';
+  keyMap = null;
+  if (mode === 'normal') {
+    // Codebook versions that have turn coding, most participants first
+    const counts = new Map();
+    for (const byHash of Object.values(obj.results || {})) for (const [hs, rec] of Object.entries(byHash)) {
+      if (!rec?.result?.turns) continue;
+      const c = counts.get(hs) || { n: 0, version: rec.codebookVersion, at: '' };
+      c.n++; if ((rec.at || '') > c.at) c.at = rec.at || '';
+      counts.set(hs, c);
+    }
+    const hashes = [...counts].sort((a, b) => b[1].n - a[1].n || b[1].at.localeCompare(a[1].at));
+    const sel = $('#hash-select');
+    sel.replaceChildren(...hashes.map(([hs, c]) => h('option', { value: hs }, `Codebook ${c.version ?? '?'} (${hs}) · ${c.n} participant(s)`)));
+    sel.hidden = hashes.length < 2;
+    hash = hashes[0]?.[0] || null;
+  } else {
+    $('#hash-select').hidden = true;
+    hash = obj.codebookHash || null;
+  }
+  storeKey = `resultsViewer.edits.${mode}.${obj.codebookHash || ''}.${obj.exportedAt || obj.createdAt || name}`;
+  try { edits = JSON.parse(localStorage.getItem(storeKey) || '{}'); } catch { edits = {}; }
+  buildList();
+  pos = 0;
+  const restored = Object.keys(edits).length;
+  return `Loaded ${name} (${mode === 'blinded' ? 'blinded' : 'with identities'})` + (restored ? ` · restored edits for ${restored} participant(s) from this browser` : '');
+}
+
+function loadKey(obj, name) {
+  if (mode !== 'blinded') return `${name}: a key only applies to a blinded results file; load that first`;
+  if (obj.codebookHash !== data.codebookHash || obj.createdAt !== data.createdAt) {
+    return `${name}: this key belongs to a different blinded export (created ${obj.createdAt}); not used`;
+  }
+  keyMap = obj.key || {};
+  buildList();
+  return `Key loaded: identities revealed`;
+}
+
+function buildList() {
+  if (mode === 'normal') {
+    list = Object.entries(data.results || {})
+      .filter(([, byHash]) => byHash[hash]?.result?.turns)
+      .map(([u, byHash]) => ({ id: u, label: u, meta: byHash[hash].participant || null }))
+      .sort((a, b) => a.label.localeCompare(b.label));
+  } else {
+    list = Object.keys(data.participants || {}).sort().map((id) => ({ id, label: keyMap?.[id] ? `${id} · ${keyMap[id].username}` : id, meta: keyMap?.[id] || null }));
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Accessors: original values, edited values
+// ---------------------------------------------------------------------------
+function record(id) { return mode === 'normal' ? data.results[id][hash] : data.participants[id]; }
+function origTurns(id) { return mode === 'normal' ? record(id).result.turns : record(id).turns; }
+function editsFor(id) { return (edits[id] ||= { turns: {}, notes: {}, reviewed: false }); }
+function turnValue(id, t, field) {
+  const e = edits[id]?.turns?.[t.index];
+  return e && field in e ? e[field] : t[field];
+}
+function currentTurns(id) {
+  return origTurns(id).map((t) => {
+    const e = edits[id]?.turns?.[t.index] || {};
+    return { ...t, ...e };
+  });
+}
+function setTurn(id, t, field, value) {
+  const pe = editsFor(id);
+  const te = (pe.turns[t.index] ||= {});
+  if (same(value, t[field])) delete te[field]; else te[field] = value;
+  if (!Object.keys(te).length) delete pe.turns[t.index];
+  persist();
+}
+function setNote(id, index, text) {
+  const pe = editsFor(id);
+  if (text.trim()) pe.notes[index] = text; else delete pe.notes[index];
+  persist();
+}
+function persist() {
+  if (!data || !storeKey) return;
+  for (const [id, pe] of Object.entries(edits)) if (!Object.keys(pe.turns).length && !Object.keys(pe.notes).length && !pe.reviewed) delete edits[id];
+  try { localStorage.setItem(storeKey, JSON.stringify(edits)); } catch { /* storage unavailable: edits stay in memory */ }
+  updateChrome();
+}
+const editedCount = (id) => Object.values(edits[id]?.turns || {}).reduce((n, te) => n + Object.keys(te).length, 0);
+
+// Totals and element levels, recomputed from the (edited) turns, same rules as rubric.js
+function derive(id, turns) {
+  const totals = { messages: turns.length, codable: 0, notCodable: 0, active: { total: 0, Self: 0, AI: 0 }, constructive: { total: 0, Self: 0, AI: 0 } };
+  for (const t of turns) {
+    if (t.icap === 'NC') { totals.notCodable++; continue; }
+    totals.codable++;
+    const b = t.icap === 'C' ? totals.constructive : totals.active;
+    b.total++;
+    if (t.source === 'AI' || t.source === 'Self') b[t.source]++;
+  }
+  const itemIds = (mode === 'normal' ? record(id).result.items : record(id).items)?.map((it) => it.id) || [];
+  const items = itemIds.map((itemId) => {
+    const el = itemId.split('_').pop();
+    const tagged = turns.filter((t) => t.icap !== 'NC' && (t.elements || []).includes(el));
+    return { id: itemId, el, level: tagged.reduce((m, t) => Math.max(m, t.icap === 'C' ? 2 : 1), 0), tagged };
+  });
+  return { totals, items };
+}
+
+// ---------------------------------------------------------------------------
+// Rendering
+// ---------------------------------------------------------------------------
+function setStatus(text) { $('#status').textContent = text || ''; }
+
+function updateChrome() {
+  requestAnimationFrame(syncBarHeight);
+  const loaded = !!data;
+  $('#drop-hint').hidden = loaded;
+  $('#nav').hidden = !loaded || !list.length;
+  $('#key-btn').hidden = mode !== 'blinded';
+  $('#download-btn').hidden = !loaded;
+  const nEdited = Object.keys(edits).length;
+  $('#discard-btn').hidden = !nEdited;
+  $('#prev-btn').disabled = pos <= 0;
+  $('#next-btn').disabled = pos >= list.length - 1;
+  const jump = $('#jump');
+  const reviewed = (id) => edits[id]?.reviewed;
+  jump.replaceChildren(...list.map((p, i) => h('option', { value: i, selected: i === pos },
+    `${i + 1}/${list.length}  ${p.label}${reviewed(p.id) ? '  ✓' : ''}${editedCount(p.id) ? '  ✎' : ''}`)));
+}
+
+function render() {
+  updateChrome();
+  const view = $('#view');
+  view.replaceChildren();
+  if (!data) return;
+  if (!list.length) { view.append(h('p', { class: 'muted' }, 'No turn-coded participants in this file.')); return; }
+  pos = Math.max(0, Math.min(pos, list.length - 1));
+  const p = list[pos];
+  const id = p.id;
+  const turns = currentTurns(id);
+  const { totals, items } = derive(id, turns);
+  const blinded = mode === 'blinded';
+  const meta = p.meta;
+  const showIdentity = !blinded || !!keyMap;
+
+  // Header: identity
+  const field = (label, value, hidden) => h('div', { class: 'field' }, h('span', { class: 'label' }, label),
+    h('span', { class: `value${hidden ? ' hidden' : ''}` }, value));
+  const hiddenText = 'hidden (load key)';
+  const rec = record(id);
+  view.append(h('div', { class: 'who' },
+    blinded ? field('Blinded ID', id) : null,
+    field('Username', showIdentity ? (meta?.username ?? id) : hiddenText, !showIdentity),
+    field('Condition', showIdentity ? (meta?.condition ? `${meta.condition}${meta.conditionName ? ` (${meta.conditionName})` : ''}` : 'not in file') : hiddenText, !showIdentity || !meta?.condition),
+    field('Scenario', showIdentity ? (meta?.scenario ?? 'not in file') : hiddenText, !showIdentity || !meta?.scenario),
+    h('div', { class: 'right' },
+      editedCount(id) ? h('span', { class: 'flag edited' }, `${editedCount(id)} edit(s)`) : null,
+      h('label', {}, h('input', { type: 'checkbox', checked: edits[id]?.reviewed || false, onchange: (e) => { const pe = editsFor(id); pe.reviewed = e.target.checked; if (e.target.checked) pe.reviewedAt = new Date().toISOString(); else delete pe.reviewedAt; persist(); render(); } }), ' Reviewed')),
+  ));
+
+  // Summary
+  const lvl = (it) => h('span', {}, `${ELEMENTS[it.el] || it.el} `, h('span', { class: `lvl lvl-${it.level}`, title: ['not evident', 'Active', 'Constructive'][it.level] }, it.level));
+  const reviewedN = list.filter((x) => edits[x.id]?.reviewed).length;
+  view.append(h('div', { class: 'summary' },
+    h('span', {}, h('b', {}, totals.messages), ' messages'),
+    h('span', {}, 'Active ', h('b', {}, totals.active.total), blinded ? null : h('span', { class: 'muted' }, ` (Self ${totals.active.Self}, AI ${totals.active.AI})`)),
+    h('span', {}, 'Constructive ', h('b', {}, totals.constructive.total), blinded ? null : h('span', { class: 'muted' }, ` (Self ${totals.constructive.Self}, AI ${totals.constructive.AI})`)),
+    h('span', {}, 'Not codable ', h('b', {}, totals.notCodable)),
+    h('span', {}, 'Element levels: ', items.map((it, i) => [i ? ' · ' : '', lvl(it)])),
+    !blinded && rec.codebookVersion ? h('span', { class: 'muted' }, `codebook ${rec.codebookVersion} · ${rec.model ?? ''}`) : null,
+    h('span', { class: 'muted' }, `${reviewedN}/${list.length} reviewed`),
+  ));
+
+  // Table
+  if (!turns.length) { view.append(h('p', { class: 'muted' }, 'This participant sent no chat messages.')); }
+  else view.append(renderTable(id, turns));
+
+  // Givens reference (from the codebook)
+  const scenarioKey = (meta?.scenario) || rec.scenario || null;
+  const givens = TC?.givens?.[scenarioKey];
+  if (givens) {
+    view.append(h('details', { class: 'givens' }, h('summary', {}, `Givens for this scenario (${givens.length}) — anything else is an inference`),
+      h('ul', {}, givens.map((g) => h('li', {}, h('span', { class: 'mono' }, g.id), ' ', g.text)))));
+  }
+}
+
+function renderTable(id, turns) {
+  const blinded = mode === 'blinded';
+  const orig = new Map(origTurns(id).map((t) => [t.index, t]));
+  const cols = ['#', 'Participant message', 'ICAP', 'Elements', 'Givens', 'Inference',
+    ...(blinded ? [] : ['Source', 'Model rationale / notes']), 'Reviewer note', ''];
+  const tbody = h('tbody');
+  for (const t of turns) {
+    const o = orig.get(t.index);
+    const isEdited = (f) => !same(t[f], o[f]);
+    const cell = (f, cls, ...kids) => h('td', { class: [cls, isEdited(f) ? 'edited' : ''].filter(Boolean).join(' '), title: isEdited(f) ? `Model: ${fmt(o[f])}` : null }, ...kids);
+    const set = (f) => (v) => { setTurn(id, o, f, v); render(); };
+
+    const icapSel = h('select', { onchange: (e) => set('icap')(e.target.value) },
+      CODES.map(([v, label]) => h('option', { value: v, selected: t.icap === v }, `${v} · ${label}`)));
+
+    const chips = h('div', { class: 'chips' }, Object.entries(ELEMENTS).map(([k, name]) => {
+      const on = (t.elements || []).includes(k);
+      return h('span', { class: `chip${on ? ' on' : ''}`, title: name, role: 'checkbox', 'aria-checked': on, tabindex: 0,
+        onclick: () => set('elements')(toggle(t.elements || [], k)),
+        onkeydown: (e) => { if (e.key === ' ' || e.key === 'Enter') { e.preventDefault(); set('elements')(toggle(t.elements || [], k)); } } }, k);
+    }));
+
+    const givensInput = h('input', { type: 'text', value: (t.givens || []).join(', '), placeholder: 'e.g. rdb.C8',
+      onchange: (e) => set('givens')(e.target.value.split(/[,\s]+/).map((s) => s.trim()).filter(Boolean)) });
+    const unknown = GIVEN_TEXT.size ? (t.givens || []).filter((g) => !GIVEN_TEXT.has(g)) : [];
+    const givensHelp = (t.givens || []).filter((g) => GIVEN_TEXT.has(g)).map((g) => h('div', { class: 'small muted' }, `${g}: ${GIVEN_TEXT.get(g)}`));
+
+    const inferenceArea = autosize(h('textarea', { value: t.inference || '', placeholder: t.icap === 'C' ? 'Inferred proposition' : '', onchange: (e) => set('inference')(e.target.value) }));
+
+    let sourceCells = [];
+    if (!blinded) {
+      const srcSel = h('select', { onchange: (e) => set('source')(e.target.value) },
+        SOURCES.map(([v, label]) => h('option', { value: v, selected: t.source === v }, `${v} · ${label}`)));
+      const ev = Array.isArray(t.sourceEvidence)
+        ? t.sourceEvidence.map((e) => h('div', { class: 'ev' }, h('span', { class: 'id' }, `${e.id} ${String(e.timestamp || '').slice(11, 19)}`), ` “${e.quote}”`))
+        : h('div', { class: 'ev muted' }, t.sourceEvidence || '');
+      const extra = t.candidatesBefore != null ? h('div', { class: 'small muted' }, `${t.candidatesBefore} suggestion(s) shown before${t.matchedSuggestions?.length ? ` · matched ${t.matchedSuggestions.join(', ')}` : ''}`) : null;
+      sourceCells = [
+        cell('source', 'src', srcSel, ev, extra),
+        h('td', { class: 'rat' + ((isEdited('rationale') || isEdited('notes')) ? ' edited' : '') },
+          autosize(h('textarea', { value: t.rationale || '', title: 'Model rationale', onchange: (e) => set('rationale')(e.target.value) })),
+          autosize(h('textarea', { value: t.notes || '', placeholder: 'notes', title: 'Model notes', onchange: (e) => set('notes')(e.target.value) }))),
+      ];
+    }
+
+    const note = edits[id]?.notes?.[t.index] || '';
+    const noteArea = autosize(h('textarea', { value: note, placeholder: 'Your note', onchange: (e) => { setNote(id, t.index, e.target.value); render(); } }));
+    const rowEdited = Object.keys(edits[id]?.turns?.[t.index] || {}).length;
+
+    tbody.append(h('tr', { class: `icap-${t.icap}` },
+      h('td', { class: 'num' }, t.index),
+      h('td', { class: 'msg' }, t.timestamp ? h('span', { class: 'time' }, String(t.timestamp).slice(11, 19) + ' UTC') : null, t.text),
+      cell('icap', 'code', icapSel),
+      cell('elements', 'els', chips),
+      cell('givens', 'giv', givensInput, unknown.length ? h('div', { class: 'warn-text' }, `Not in codebook: ${unknown.join(', ')}`) : null, givensHelp),
+      cell('inference', 'inf', inferenceArea, t.icap === 'C' && !t.inference ? h('div', { class: 'warn-text' }, 'Constructive needs an inference') : null),
+      ...sourceCells,
+      h('td', { class: 'note' + (note ? ' edited' : '') }, noteArea),
+      h('td', { class: 'row-actions' }, rowEdited ? h('button', { title: 'Restore the model\'s coding for this row', onclick: () => { delete editsFor(id).turns[t.index]; persist(); render(); } }, 'Revert') : null),
+    ));
+  }
+  return h('div', { class: 'table-wrap' }, h('table', { class: 'turns' }, h('thead', {}, h('tr', {}, cols.map((c) => h('th', {}, c)))), tbody));
+}
+
+function toggle(arr, k) {
+  const order = Object.keys(ELEMENTS);
+  const s = new Set(arr);
+  s.has(k) ? s.delete(k) : s.add(k);
+  return order.filter((x) => s.has(x));
+}
+function fmt(v) { return Array.isArray(v) ? (v.join(', ') || '(none)') : (v === '' || v == null ? '(empty)' : String(v)); }
+function autosize(ta) {
+  const fit = () => { ta.style.height = 'auto'; ta.style.height = Math.max(ta.scrollHeight + 2, 34) + 'px'; };
+  ta.addEventListener('input', fit);
+  requestAnimationFrame(fit);
+  return ta;
+}
+
+// ---------------------------------------------------------------------------
+// Download: same format as the input, with edits applied
+// ---------------------------------------------------------------------------
+// Each changed turn gets `review: { original: { field: modelValue }, note }`;
+// each participant with edits or a review flag gets `review: { reviewed, edits, reviewedAt }`, where
+// reviewedAt is when the Reviewed box was ticked (absent if it isn't ticked);
+// totals and element levels are recomputed from the edited turns.
+function buildEdited() {
+  const out = clone(data);
+  const now = new Date().toISOString();
+  for (const p of list) {
+    const pe = edits[p.id];
+    if (!pe) continue;
+    const id = p.id;
+    const turns = origTurns(id).map((t) => {
+      const te = pe.turns[t.index] || {};
+      const note = pe.notes[t.index];
+      const nt = { ...t, ...te };
+      if (Object.keys(te).length || note) {
+        nt.review = { ...(Object.keys(te).length ? { original: Object.fromEntries(Object.keys(te).map((f) => [f, t[f]])) } : {}), ...(note ? { note } : {}) };
+      }
+      return nt;
+    });
+    const { totals, items } = derive(id, turns);
+    const review = { reviewed: !!pe.reviewed, edits: editedCount(id), ...(pe.reviewed && pe.reviewedAt ? { reviewedAt: pe.reviewedAt } : {}) };
+    if (mode === 'normal') {
+      const r = out.results[id][hash];
+      r.result.turns = turns;
+      r.result.totals = totals;
+      r.result.items = items.map((it) => ({ id: it.id, level: it.level,
+        evidence: it.tagged.map((t) => ({ source: t.message, quote: t.text })),
+        rationale: it.tagged.length ? `Derived from reviewed turns: ${it.tagged.map((t) => `${t.message} (${t.icap}, ${t.source})`).join(', ')}.` : 'No chat message refers to this element.' }));
+      r.review = review;
+    } else {
+      const r = out.participants[id];
+      r.turns = turns;
+      r.totals = { messages: totals.messages, codable: totals.codable, notCodable: totals.notCodable, active: totals.active.total, constructive: totals.constructive.total };
+      r.items = items.map((it) => ({ id: it.id, level: it.level }));
+      r.review = review;
+    }
+  }
+  out.downloadedAt = now;
+  return out;
+}
+
+function download() {
+  const blob = new Blob([JSON.stringify(buildEdited(), null, 2)], { type: 'application/json' });
+  const a = h('a', { href: URL.createObjectURL(blob), download: fileName.replace(/\.json$/i, '') + '-reviewed.json' });
+  document.body.append(a); a.click(); a.remove();
+}
+
+// ---------------------------------------------------------------------------
+// Wiring
+// ---------------------------------------------------------------------------
+function go(delta) {
+  if (!list.length) return;
+  const next = Math.max(0, Math.min(list.length - 1, pos + delta));
+  if (next === pos) return;
+  pos = next; render(); window.scrollTo(0, 0);
+}
+$('#prev-btn').addEventListener('click', () => go(-1));
+$('#next-btn').addEventListener('click', () => go(1));
+$('#jump').addEventListener('change', (e) => { pos = +e.target.value; render(); window.scrollTo(0, 0); });
+$('#hash-select').addEventListener('change', (e) => { hash = e.target.value; buildList(); pos = 0; render(); });
+$('#download-btn').addEventListener('click', download);
+$('#discard-btn').addEventListener('click', () => {
+  if (!confirm('Discard all edits, notes and review marks for this file?')) return;
+  edits = {}; try { localStorage.removeItem(storeKey); } catch { /* ignore */ }
+  render();
+});
+document.addEventListener('keydown', (e) => {
+  if (e.target.closest('input, textarea, select, [contenteditable]') || e.metaKey || e.ctrlKey || e.altKey) return;
+  if (e.key === 'ArrowRight') go(1);
+  if (e.key === 'ArrowLeft') go(-1);
+});
+$('#file-input').addEventListener('change', (e) => { addFiles([...e.target.files]); e.target.value = ''; });
+$('#key-input').addEventListener('change', (e) => { addFiles([...e.target.files]); e.target.value = ''; });
+let dragDepth = 0;
+window.addEventListener('dragenter', (e) => { e.preventDefault(); dragDepth++; document.body.classList.add('dragging'); });
+window.addEventListener('dragleave', () => { if (--dragDepth <= 0) { dragDepth = 0; document.body.classList.remove('dragging'); } });
+window.addEventListener('dragover', (e) => e.preventDefault());
+window.addEventListener('drop', (e) => { e.preventDefault(); dragDepth = 0; document.body.classList.remove('dragging'); addFiles([...e.dataTransfer.files]); });
+function syncBarHeight() { document.documentElement.style.setProperty('--bar-h', $('header.bar').offsetHeight + 'px'); }
+window.addEventListener('resize', syncBarHeight);
+window.addEventListener('beforeunload', () => persist());
+render();
+loadCodebook().then(() => {
+  if (!CB) setStatus('default-codebook.js not found (looked in this folder and in log-viewer/): code labels and given texts are unavailable.');
+  render();
+});
+</script>
+</body>
+</html>
