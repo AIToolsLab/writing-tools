@@ -22,6 +22,7 @@
 import type { Context } from 'hono';
 import type { SessionUser } from './auth.js'; // type-only: never runs the auth module
 import { openaiApiKey, openaiDemoApiKey } from './config.js';
+import { keyNameFor, openaiErrorCode, recordUpstream } from './health.js';
 import { captureException } from './posthog.js';
 import { isPricedModel } from './pricing.js';
 import { FALLBACK_MODEL, quotaStatus } from './quota.js';
@@ -375,14 +376,21 @@ export function openaiProxy(endpoint: OpenAIEndpoint, options: ProxyOptions) {
 
 		const startedAt = Date.now();
 
-		const upstream = await fetch(`${OPENAI_BASE}/${endpoint}`, {
-			method: 'POST',
-			headers: {
-				Authorization: `Bearer ${attribution.apiKey}`,
-				'Content-Type': 'application/json',
-			},
-			body: withUsageReporting(outgoing, outgoingText, endpoint),
-		});
+		const keyName = keyNameFor(attribution.apiKey);
+		let upstream: Response;
+		try {
+			upstream = await fetch(`${OPENAI_BASE}/${endpoint}`, {
+				method: 'POST',
+				headers: {
+					Authorization: `Bearer ${attribution.apiKey}`,
+					'Content-Type': 'application/json',
+				},
+				body: withUsageReporting(outgoing, outgoingText, endpoint),
+			});
+		} catch (e) {
+			recordUpstream(keyName, 0); // network failure: feeds /api/health
+			throw e;
+		}
 
 		const contentType =
 			upstream.headers.get('content-type') ??
@@ -429,8 +437,16 @@ export function openaiProxy(endpoint: OpenAIEndpoint, options: ProxyOptions) {
 			}
 		};
 
-		if (!streaming || !upstream.body) {
+		// Error responses are buffered even when a stream was asked for: they're a
+		// small JSON body, and /api/health needs its error code (a 429 can mean a
+		// rate limit, which passes, or exhausted quota, which doesn't).
+		if (!streaming || !upstream.body || !upstream.ok) {
 			const text = await upstream.text();
+			recordUpstream(
+				keyName,
+				upstream.status,
+				upstream.ok ? null : openaiErrorCode(text),
+			);
 			// An empty-bodied upstream 200 is a transport failure, not a real
 			// response: Node 26's undici negotiates HTTP/2 to api.openai.com by
 			// default (undici 8 flipped `allowH2` on) and its h2 client can tear a
@@ -473,6 +489,7 @@ export function openaiProxy(endpoint: OpenAIEndpoint, options: ProxyOptions) {
 		// Reading this branch also dates the first token. tee() pulls from the source
 		// as fast as it arrives regardless of how slowly the client reads its branch,
 		// so the timing reflects OpenAI, not a stalled sidebar.
+		recordUpstream(keyName, upstream.status);
 		const [toClient, toMeter] = upstream.body.tee();
 		void (async () => {
 			const scanner = createSseUsageScanner();

@@ -11,6 +11,7 @@ import {
 	openaiApiKey,
 	PORT,
 } from './config.js';
+import { startHealthProbes } from './health.js';
 import { shutdownPosthog } from './posthog.js';
 import { serveFrontend } from './static.js';
 
@@ -83,6 +84,9 @@ if (auth && DEBUG) {
 // last so every /api/* route above — including the dynamic device/debug ones —
 // takes precedence. No-op in local dev, where the static root doesn't exist.
 serveFrontend(app);
+
+// Background key checks for GET /api/health (see health.ts).
+startHealthProbes();
 
 const server = serve(
 	{ fetch: app.fetch, port: PORT, hostname: '0.0.0.0' },
