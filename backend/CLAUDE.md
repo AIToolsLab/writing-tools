@@ -71,6 +71,13 @@ thin: it proxies OpenAI requests with the server-held API key and writes study l
   every `/api/*` route so the API always wins; it's a no-op in local dev, where the
   static root doesn't exist. Cache rules: `no-store` for `.html`/`manifest.xml`
   (they reference content-hashed bundles by name), `immutable` for hashed assets.
+- **Health** (`src/health.ts`, see `docs/health-monitoring.md`): `GET /api/health`
+  for the external status monitor. It answers 503 on a rejected, forbidden or
+  out-of-quota OpenAI key, low disk or an unwritable data dir, a failing DB, or
+  sustained error rates. The proxy and realtime routes report each upstream
+  outcome via `recordUpstream`. The proxy buffers upstream *error* responses even
+  for streams so the error code can be read. `startHealthProbes` (index.ts only)
+  checks keys every 15 min. State is in memory.
 - **Telemetry** (`src/posthog.ts`): optional PostHog error capture; a no-op when
   `POSTHOG_PROJECT_TOKEN` is unset. `deletePosthogPerson` (used by both erasure
   paths) hits the PostHog *management* API and needs `POSTHOG_PERSONAL_API_KEY` +

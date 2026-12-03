@@ -17,6 +17,14 @@ import {
 	acceptedOAuthClientIds,
 } from './config.js';
 import { eraseLoggedData } from './erasure.js';
+import {
+	HEALTH_PATH,
+	healthHandler,
+	keyNameFor,
+	openaiErrorCode,
+	recordUpstream,
+	serverErrorMiddleware,
+} from './health.js';
 import { appendLog, pollLogs, zipLogs } from './logging.js';
 import {
 	attributeRequest,
@@ -109,6 +117,10 @@ export function createApp({ auth }: { auth?: Auth } = {}): Hono {
 		}),
 	);
 	app.use('*', posthogMiddleware);
+	app.use('*', serverErrorMiddleware);
+	// For the external status monitor: 503 when anything needs a human (bad or
+	// out-of-quota key, low disk, sustained errors). See src/health.ts.
+	app.get(HEALTH_PATH, healthHandler);
 
 	if (auth) {
 		app.get('/api/oauth/login', oauthLoginHandler);
@@ -237,10 +249,16 @@ export function createApp({ auth }: { auth?: Auth } = {}): Hono {
 				'[realtime-session] upstream fetch failed:',
 				(e as Error).message,
 			);
+			recordUpstream(keyNameFor(key), 0);
 			throw e; // -> onError -> 500 JSON
 		}
 
 		const text = await upstream.text();
+		recordUpstream(
+			keyNameFor(key),
+			upstream.status,
+			upstream.ok ? null : openaiErrorCode(text),
+		);
 		if (!upstream.ok) {
 			console.warn(`[realtime-session] ${upstream.status} ${text.slice(0, 200)}`);
 		}
